@@ -5135,7 +5135,7 @@ pub struct Renderer {
     /// level 16, as a weak GPU's levels are) and the probe/ViewportFrame
     /// passes use `probe_samples` (4x when sampled MSAA is supported, 1x on
     /// OpenGL); a set is some thirty pipelines through the driver's compiler.
-    pipelines: [Option<std::sync::Arc<ViewportPipelines>>; 3],
+    pipelines: [Option<ViewportPipelines>; 3],
     /// Lazily-built `@group(3)` pixel-probe variant of `pipelines` (zero cost when unused).
     probe_pipelines: [Option<ViewportPipelines>; 3],
     /// Pixel Path Inspector capture/readback state (`pixel_probe.rs`).
@@ -5148,7 +5148,7 @@ pub struct Renderer {
     /// draw with it: Automatic on a weak GPU, Low): the frame that first
     /// needs one takes it instead of compiling it itself (seconds on Mesa
     /// ANV the first time a build's shaders are seen).
-    pipelines_pending: [Option<std::sync::mpsc::Receiver<std::sync::Arc<ViewportPipelines>>>; 3],
+    pipelines_pending: [Option<std::sync::mpsc::Receiver<ViewportPipelines>>; 3],
     terrain_layout: wgpu::BindGroupLayout,
     /// Skinned parts deformed on the GPU (skin_gpu.rs).
     skin: crate::skin_gpu::SkinGpu,
@@ -6483,10 +6483,8 @@ impl Renderer {
                     let Some(_gpu) = crate::render_thread::gpu_work() else { return };
                     let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
                     let made = ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, samples, reduced, tight, clamp, storage_lights, full_mat, None);
-                    let made = std::sync::Arc::new(made);
-                    if tx.send(made.clone()).is_ok() {
-                        made.warm_all(&device);
-                    }
+                    made.warm_all(&device);
+                    let _ = tx.send(made);
                 });
                 if spawned.is_ok() {
                     r.pipelines_pending[sample_slot(samples)] = Some(rx);
@@ -8196,7 +8194,7 @@ impl Renderer {
                 if rustudio_core::load_trace::startup_trace() {
                     eprintln!("[startup] viewport pipelines for {samples} sample(s) a pixel built in {} ms", t0.elapsed().as_millis());
                 }
-                self.pipelines[slot] = Some(std::sync::Arc::new(made));
+                self.pipelines[slot] = Some(made);
             }
         }
         self.pipelines[slot].as_ref().expect("just made")
@@ -9959,7 +9957,7 @@ impl Renderer {
         // Upgrade water from flat fallback normals once background Studio assets
         // (e.g. `studio-extra.pack.gz` on wasm32) finish loading.
         if let (Some(vp), Some(tgt)) = (
-            self.pipelines[sample_slot(samples)].as_mut().and_then(std::sync::Arc::get_mut),
+            self.pipelines[sample_slot(samples)].as_mut(),
             self.target.as_mut(),
         ) {
             if vp.water.try_reload_normals(device, queue) {
@@ -10086,7 +10084,7 @@ impl Renderer {
         }
 
         let target = self.target.as_ref()?;
-        let normal_viewport = self.pipelines[sample_slot(samples)].as_deref()?;
+        let normal_viewport = self.pipelines[sample_slot(samples)].as_ref()?;
         let viewport = if probe_active {
             self.probe_pipelines[sample_slot(samples)]
                 .as_ref()
@@ -10095,7 +10093,7 @@ impl Renderer {
             normal_viewport
         };
         // (the probe's faces draw with the probe_samples set: below)
-        let probe_viewport = self.pipelines[sample_slot(self.probe_samples)].as_deref();
+        let probe_viewport = self.pipelines[sample_slot(self.probe_samples)].as_ref();
         let cloud_slot = sample_slot(samples);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("viewport"),
