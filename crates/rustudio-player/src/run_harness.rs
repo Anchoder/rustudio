@@ -405,6 +405,13 @@ impl RunHarness {
             path
         };
         if due && !self.screenshot_requested {
+            if game.frame_no <= 1
+                && !game.gui.world_batches.is_empty()
+                && ctx.fonts(|fonts| fonts.font_atlas_has_dirty())
+            {
+                ctx.request_repaint();
+                return None;
+            }
             self.screenshot_requested = true;
             game.write_asset_report();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));

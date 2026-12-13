@@ -890,6 +890,16 @@ pub mod gpu_check {
             ))),
             surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
         };
+        let quality = Some(crate::quality::Profile::at(1));
+        let slot = sample_slot(r.viewport_samples(&rs, quality, true));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let pending = r.pipelines_pending[slot].replace(receiver);
+        assert!(r.preparing_viewport(&rs, quality));
+        drop(sender);
+        assert!(!r.preparing_viewport(&rs, quality));
+        assert!(r.pipelines_pending[slot].is_none());
+        r.pipelines_pending[slot] = pending;
+
         let cam = Vec3::new(0.0, 20.0, 40.0);
         let view = Mat4::look_at_rh(cam, Vec3::ZERO, Vec3::Y);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, -cam.normalize(), Vec3::Y);
@@ -5125,7 +5135,7 @@ pub struct Renderer {
     /// level 16, as a weak GPU's levels are) and the probe/ViewportFrame
     /// passes use `probe_samples` (4x when sampled MSAA is supported, 1x on
     /// OpenGL); a set is some thirty pipelines through the driver's compiler.
-    pipelines: [Option<ViewportPipelines>; 3],
+    pipelines: [Option<std::sync::Arc<ViewportPipelines>>; 3],
     /// Lazily-built `@group(3)` pixel-probe variant of `pipelines` (zero cost when unused).
     probe_pipelines: [Option<ViewportPipelines>; 3],
     /// Pixel Path Inspector capture/readback state (`pixel_probe.rs`).
@@ -5138,7 +5148,7 @@ pub struct Renderer {
     /// draw with it: Automatic on a weak GPU, Low): the frame that first
     /// needs one takes it instead of compiling it itself (seconds on Mesa
     /// ANV the first time a build's shaders are seen).
-    pipelines_pending: [Option<std::sync::mpsc::Receiver<ViewportPipelines>>; 3],
+    pipelines_pending: [Option<std::sync::mpsc::Receiver<std::sync::Arc<ViewportPipelines>>>; 3],
     terrain_layout: wgpu::BindGroupLayout,
     /// Skinned parts deformed on the GPU (skin_gpu.rs).
     skin: crate::skin_gpu::SkinGpu,
@@ -6473,8 +6483,10 @@ impl Renderer {
                     let Some(_gpu) = crate::render_thread::gpu_work() else { return };
                     let (device, queue, g, t, gl, tr, tx) = (device, queue, g, t, gl, tr, tx);
                     let made = ViewportPipelines::new(&device, &queue, &g, &t, &gl, &tr, samples, reduced, tight, clamp, storage_lights, full_mat, None);
-                    made.warm_all(&device);
-                    let _ = tx.send(made);
+                    let made = std::sync::Arc::new(made);
+                    if tx.send(made.clone()).is_ok() {
+                        made.warm_all(&device);
+                    }
                 });
                 if spawned.is_ok() {
                     r.pipelines_pending[sample_slot(samples)] = Some(rx);
@@ -8116,6 +8128,45 @@ impl Renderer {
         })
     }
 
+    fn viewport_samples(&self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>, low_detail: bool) -> u32 {
+        // Shading detail Low draws one sample a pixel, as Studio does at
+        // every quality level up to 16 (quality.rs samples(); a weak GPU's
+        // levels): 4x MSAA multiplied the raster, the see-through encode
+        // and decode (both per sample) and the resolve.
+        let manual = if low_detail { 1 } else { SAMPLES };
+        let mut samples = quality.map_or(manual, |profile| profile.samples());
+        if samples == 2 && !supports_two_samples(rs) {
+            samples = 1;
+        }
+        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
+        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
+        // Automatic/manual quality never retries a failing MSAA reallocation)
+        if cfg!(any(target_os = "ios", target_os = "android"))
+            || !self.caps.sampled_msaa()
+            || self.msaa_unavailable
+            || crate::gpu_health::oom_seen()
+        {
+            samples = 1;
+        }
+        samples
+    }
+
+    pub fn preparing_viewport(&mut self, rs: &egui_wgpu::RenderState, quality: Option<crate::quality::Profile>) -> bool {
+        if self.target.is_some() || self.pipelines_pending.iter().all(Option::is_none) {
+            return false;
+        }
+        let low_detail = rustudio_core::rustudio_settings::performance_value("detail") == "low";
+        let slot = sample_slot(self.viewport_samples(rs, quality, low_detail));
+        let Some(rx) = &self.pipelines_pending[slot] else { return false };
+        match rx.try_recv() {
+            Ok(pipelines) => self.pipelines[slot] = Some(pipelines),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
+        self.pipelines_pending[slot] = None;
+        false
+    }
+
     fn pipelines(&self, samples: u32) -> &ViewportPipelines {
         self.pipelines[sample_slot(samples)].as_ref().expect("viewport pipelines made by ensure_pipelines")
     }
@@ -8145,7 +8196,7 @@ impl Renderer {
                 if rustudio_core::load_trace::startup_trace() {
                     eprintln!("[startup] viewport pipelines for {samples} sample(s) a pixel built in {} ms", t0.elapsed().as_millis());
                 }
-                self.pipelines[slot] = Some(made);
+                self.pipelines[slot] = Some(std::sync::Arc::new(made));
             }
         }
         self.pipelines[slot].as_ref().expect("just made")
@@ -9153,26 +9204,8 @@ impl Renderer {
         if rustudio_core::profiler::active() {
             rustudio_core::profiler::counter("lights", rustudio_core::profiler::Cat::Render, frame.lights.len() as f64);
         }
-        // Shading detail Low draws one sample a pixel, as Studio does at
-        // every quality level up to 16 (quality.rs samples(); a weak GPU's
-        // levels): 4x MSAA multiplied the raster, the see-through encode
-        // and decode (both per sample) and the resolve.
         let low_detail = rustudio_core::rustudio_settings::performance_value("detail") == "low";
-        let manual = if low_detail { 1 } else { SAMPLES };
-        let mut samples = frame.quality.map_or(manual, |profile| profile.samples());
-        if samples == 2 && !supports_two_samples(rs) {
-            samples = 1;
-        }
-        // (no multisampled textures to sample on OpenGL/mobile: gpu_caps.rs; also
-        // stay at 1× once VRAM has hit OOM or an MSAA target allocation failed so
-        // Automatic/manual quality never retries a failing MSAA reallocation)
-        if cfg!(any(target_os = "ios", target_os = "android"))
-            || !self.caps.sampled_msaa()
-            || self.msaa_unavailable
-            || crate::gpu_health::oom_seen()
-        {
-            samples = 1;
-        }
+        let mut samples = self.viewport_samples(rs, frame.quality, low_detail);
         self.ensure_target(rs, size, samples);
         for p in self.highlight.iter_mut().flatten() {
             p.begin_frame();
@@ -9926,7 +9959,7 @@ impl Renderer {
         // Upgrade water from flat fallback normals once background Studio assets
         // (e.g. `studio-extra.pack.gz` on wasm32) finish loading.
         if let (Some(vp), Some(tgt)) = (
-            self.pipelines[sample_slot(samples)].as_mut(),
+            self.pipelines[sample_slot(samples)].as_mut().and_then(std::sync::Arc::get_mut),
             self.target.as_mut(),
         ) {
             if vp.water.try_reload_normals(device, queue) {
@@ -10053,7 +10086,7 @@ impl Renderer {
         }
 
         let target = self.target.as_ref()?;
-        let normal_viewport = self.pipelines[sample_slot(samples)].as_ref()?;
+        let normal_viewport = self.pipelines[sample_slot(samples)].as_deref()?;
         let viewport = if probe_active {
             self.probe_pipelines[sample_slot(samples)]
                 .as_ref()
@@ -10062,7 +10095,7 @@ impl Renderer {
             normal_viewport
         };
         // (the probe's faces draw with the probe_samples set: below)
-        let probe_viewport = self.pipelines[sample_slot(self.probe_samples)].as_ref();
+        let probe_viewport = self.pipelines[sample_slot(self.probe_samples)].as_deref();
         let cloud_slot = sample_slot(samples);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("viewport"),
